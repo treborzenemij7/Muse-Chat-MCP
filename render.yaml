@@ -1,0 +1,44 @@
+services:
+  - type: web
+    name: muse-chat-mcp
+    runtime: docker
+    plan: starter
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3000"
+      - key: HOST
+        value: 0.0.0.0
+      - key: MUSE_CLOUD_MODE
+        value: "1"
+      - key: MUSE_HEADLESS
+        value: "1"
+      - key: MUSE_NO_SANDBOX
+        value: "1"
+      - key: MUSE_SHIM_PORT
+        value: "0"
+      - key: MUSE_EXECUTABLE_PATH
+        value: /usr/bin/chromium
+      - key: MUSE_PROFILE_DIR
+        value: /app/.muse-profile
+      - key: MCP_AUTH_TOKEN
+        generateValue: true
+      - key: MCP_ALLOWED_ORIGINS
+        sync: false
+      - key: MUSE_COOKIE_HATCH_SESS
+        sync: false
+      - key: MUSE_COOKIE_HATCH_NATIVE_AUTH_DEVICE
+        sync: false
+      - key: MUSE_COOKIE_HATCH_GW
+        sync: false
+      - key: MUSE_COOKIE_HATCH_VML
+        sync: false
+      - key: MUSE_COOKIES_RAW
+        sync: false
+      - key: MUSE_COOKIES_JSON
+        sync: false
+      - key: MUSE_STORAGE_STATE_B64
+        sync: false

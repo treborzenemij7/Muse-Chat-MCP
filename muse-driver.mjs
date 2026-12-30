@@ -26,6 +26,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { parseMuseAuthFromEnv, getCookieSummary, isBlockedPrivateUrl } from './muse-cookies.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -49,6 +50,9 @@ const PROFILE_DIR =
   process.env.MUSE_PROFILE_DIR || path.join(__dirname, '.muse-profile')
 const HEADLESS = process.env.MUSE_HEADLESS === '1'
 const CHANNEL = process.env.MUSE_CHANNEL || 'chrome'
+const EXECUTABLE_PATH = process.env.MUSE_EXECUTABLE_PATH || ''
+const CLOUD_MODE = process.env.MUSE_CLOUD_MODE === '1'
+const NO_SANDBOX = process.env.MUSE_NO_SANDBOX === '1' || CLOUD_MODE || fs.existsSync('/.dockerenv')
 const LAUNCH_TIMEOUT = Number(process.env.MUSE_LAUNCH_TIMEOUT_MS || 60000)
 // Streaming: only surface text that has been stable this long, so we never emit
 // a mid-generation "skeleton" that Muse later rewrites (which would duplicate in
@@ -77,24 +81,59 @@ class MuseDriver {
     return !!(this.ctx && this.page && !this.page.isClosed())
   }
 
+  async _injectEnvAuth(ctx) {
+    const auth = parseMuseAuthFromEnv()
+    if (auth.cookies.length > 0) {
+      await ctx.addCookies(auth.cookies)
+    }
+    if (auth.localStorage.length > 0) {
+      await ctx.addInitScript((origins) => {
+        for (const o of origins) {
+          if (location.origin === o.origin && Array.isArray(o.localStorage)) {
+            for (const kv of o.localStorage) {
+              try {
+                localStorage.setItem(kv.name, kv.value)
+              } catch { /* ignore storage errors */ }
+            }
+          }
+        }
+      }, auth.localStorage)
+    }
+  }
+
   async launch() {
     if (this.isRunning()) return this.page
     const { chromium } = await import('playwright-core')
 
-    const launchPersistent = () =>
-      chromium.launchPersistentContext(PROFILE_DIR, {
-        channel: CHANNEL,
-        headless: HEADLESS,
-        viewport: { width: 1366, height: 900 },
-        acceptDownloads: false,
-        ignoreDefaultArgs: ['--enable-automation'],
-        args: [
-          '--no-first-run',
-          '--no-default-browser-check',
-          '--disable-blink-features=AutomationControlled',
-          '--disable-features=Translate,OptimizationGuideModelDownloading',
-        ],
-      })
+    fs.mkdirSync(PROFILE_DIR, { recursive: true })
+    const launchArgs = [
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-blink-features=AutomationControlled',
+      '--disable-features=Translate,OptimizationGuideModelDownloading',
+    ]
+    if (NO_SANDBOX) {
+      launchArgs.push(
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-gpu',
+      )
+    }
+    const launchOpts = {
+      headless: HEADLESS,
+      viewport: { width: 1366, height: 900 },
+      acceptDownloads: false,
+      ignoreDefaultArgs: ['--enable-automation'],
+      args: launchArgs,
+    }
+    if (EXECUTABLE_PATH) {
+      launchOpts.executablePath = EXECUTABLE_PATH
+    } else if (CHANNEL && CHANNEL !== 'none') {
+      launchOpts.channel = CHANNEL
+    }
+
+    const launchPersistent = () => chromium.launchPersistentContext(PROFILE_DIR, launchOpts)
     const attachCDP = async (url) => {
       this.browser = await chromium.connectOverCDP(url)
       this.ctx = this.browser.contexts()[0] || (await this.browser.newContext())
@@ -138,6 +177,7 @@ class MuseDriver {
       this.page = null
       this.browser = null
     })
+    await this._injectEnvAuth(this.ctx)
     const pages = this.ctx.pages()
     this.page = pages.find((p) => p.url().includes('muse.ai')) || pages[0] || (await this.ctx.newPage())
     this.page.setDefaultTimeout(LAUNCH_TIMEOUT)
@@ -195,8 +235,19 @@ class MuseDriver {
   async status() {
     const running = this.isRunning()
     const url = running ? this.page.url() : null
+    const cookieSummary = getCookieSummary()
     if (!running) {
-      return { browserRunning: false, url: null, loggedIn: false, composerReady: false, profileDir: PROFILE_DIR, headless: HEADLESS }
+      return {
+        browserRunning: false,
+        url: null,
+        loggedIn: false,
+        composerReady: false,
+        profileDir: PROFILE_DIR,
+        headless: HEADLESS,
+        cookiesConfigured: cookieSummary.configured,
+        cookieNames: cookieSummary.names,
+        missingRequiredCookies: cookieSummary.missingRequired,
+      }
     }
     const auth = await this.checkAuth()
     const composerReady = await this.hasComposer()
@@ -208,12 +259,29 @@ class MuseDriver {
       composerReady,
       profileDir: PROFILE_DIR,
       headless: HEADLESS,
+      cookiesConfigured: cookieSummary.configured,
+      cookieNames: cookieSummary.names,
+      missingRequiredCookies: cookieSummary.missingRequired,
     }
   }
 
   /** Open the app and, if needed, wait for the user to complete Meta login. */
   async login(timeoutMs = 300000) {
     await this.gotoApp()
+    if (HEADLESS) {
+      const auth = await this.checkAuth()
+      if (auth.ok) return { loggedIn: true, viewerId: auth.viewerId || null }
+      return {
+        loggedIn: false,
+        headless: true,
+        missingRequiredCookies: getCookieSummary().missingRequired,
+        hint:
+          'Headless/cloud mode cannot open a GUI Chrome login window. Set ' +
+          'MUSE_COOKIE_HATCH_SESS and MUSE_COOKIE_HATCH_NATIVE_AUTH_DEVICE ' +
+          '(or MUSE_COOKIES_RAW / MUSE_COOKIES_JSON / MUSE_STORAGE_STATE_B64) ' +
+          'in your cloud environment variables and restart the service.',
+      }
+    }
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline) {
       const auth = await this.checkAuth()
@@ -251,11 +319,26 @@ class MuseDriver {
    *          { name, mimeType, buffer } (Buffer or base64 string).
    */
   async _toFilePayloads(files) {
+    const resolveAllowedLocalPath = (localPath) => {
+      if (!CLOUD_MODE) return localPath
+      const allowedRoot = process.env.MUSE_ALLOWED_UPLOAD_DIR
+      if (!allowedRoot) {
+        throw new Error('Local file attachments are disabled in cloud mode (set MUSE_ALLOWED_UPLOAD_DIR to opt in)')
+      }
+      const rootResolved = path.resolve(allowedRoot)
+      const targetResolved = path.resolve(localPath)
+      const rel = path.relative(rootResolved, targetResolved)
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+        throw new Error('Local file attachment path is outside MUSE_ALLOWED_UPLOAD_DIR')
+      }
+      return targetResolved
+    }
+
     const out = []
     for (const f of files || []) {
       if (!f) continue
       let e = f
-      if (typeof e === 'string') e = /^(https?:|data:)/i.test(e) ? { url: e } : { path: e }
+      if (typeof e === 'string') e = /^(https?:|data:|file:)/i.test(e) ? { url: e } : { path: e }
 
       if (e.buffer) {
         const buf = Buffer.isBuffer(e.buffer) ? e.buffer : Buffer.from(e.buffer, 'base64')
@@ -270,8 +353,17 @@ class MuseDriver {
           continue
         }
       }
-      if (e.url && /^file:\/\//i.test(e.url)) { out.push(fileURLToPath(e.url)); continue }
+      if (e.url && /^file:\/\//i.test(e.url)) {
+        if (CLOUD_MODE) {
+          throw new Error('file:// attachments are disabled in cloud mode')
+        }
+        out.push(fileURLToPath(e.url))
+        continue
+      }
       if (e.url && /^https?:\/\//i.test(e.url)) {
+        if (CLOUD_MODE && process.env.MUSE_ALLOW_PRIVATE_URLS !== '1' && isBlockedPrivateUrl(e.url)) {
+          throw new Error('Blocked private or non-HTTP attachment URL in cloud mode')
+        }
         const res = await fetch(e.url)
         if (!res.ok) throw new Error(`failed to fetch attachment ${e.url}: ${res.status}`)
         const buf = Buffer.from(await res.arrayBuffer())
@@ -280,8 +372,8 @@ class MuseDriver {
         out.push({ name, mimeType: res.headers.get('content-type') || e.mimeType || 'application/octet-stream', buffer: buf })
         continue
       }
-      if (e.url) { out.push(e.url); continue } // bare local path passed via `url`
-      if (e.path) out.push(e.path)
+      if (e.url) { out.push(resolveAllowedLocalPath(e.url)); continue } // bare local path passed via `url`
+      if (e.path) out.push(resolveAllowedLocalPath(e.path))
     }
     return out
   }

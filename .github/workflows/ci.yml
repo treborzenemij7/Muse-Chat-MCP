@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - feat/cloud-mcp-http-sse
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Syntax check
+        run: node --check muse-cookies.mjs muse-driver.mjs muse-server.mjs muse-http-server.mjs
+
+      - name: Run test suite
+        run: npm test
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t muse-chat-mcp:ci .
+
+      - name: Verify bundled Chromium
+        run: docker run --rm --entrypoint chromium muse-chat-mcp:ci --version
+
+      - name: Smoke test HTTP/SSE MCP container
+        run: |
+          docker run -d --name muse-ci -p 3000:3000 \
+            -e MCP_AUTH_TOKEN=ci-token \
+            -e MUSE_SHIM_PORT=0 \
+            muse-chat-mcp:ci
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          echo "Health check:"
+          curl -fsS http://127.0.0.1:3000/health
+          echo ""
+
+          UNAUTH_CODE="$(curl -s -o /dev/null -w '%{http_code}' \
+            -X POST http://127.0.0.1:3000/mcp \
+            -H 'Content-Type: application/json' \
+            -d '{}')"
+          echo "Unauthenticated POST /mcp status: ${UNAUTH_CODE}"
+          test "${UNAUTH_CODE}" = "401"
+
+          AUTH_CODE="$(curl -sS -D /tmp/mcp-headers.txt -o /tmp/mcp-body.txt -w '%{http_code}' \
+            -X POST http://127.0.0.1:3000/mcp \
+            -H 'Content-Type: application/json' \
+            -H 'Accept: application/json, text/event-stream' \
+            -H 'Authorization: Bearer ci-token' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1.0.0"}}}')"
+          echo "Authenticated initialize POST /mcp status: ${AUTH_CODE}"
+          test "${AUTH_CODE}" = "200"
+          grep -qi '^mcp-session-id:' /tmp/mcp-headers.txt
+
+      - name: Container logs (on failure)
+        if: failure()
+        run: docker logs muse-ci || true
+
+      - name: Cleanup container
+        if: always()
+        run: docker rm -f muse-ci || true

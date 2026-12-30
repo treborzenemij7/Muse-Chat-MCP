@@ -1,0 +1,14 @@
+.git
+.github
+node_modules
+.muse-profile
+*.muse-profile
+downloads
+*.har
+.env
+.env.*
+docs
+manual
+examples
+test
+*.log
