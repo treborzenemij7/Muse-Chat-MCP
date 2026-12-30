@@ -22,6 +22,9 @@
  *   MUSE_CHANNEL       chrome | msedge   (default chrome)
  * ------------------------------------------------------------------
  */
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
@@ -224,7 +227,18 @@ async function main() {
   process.stdin.on('close', shutdown)
 }
 
-main().catch((err) => {
-  log('fatal:', err)
-  process.exit(1)
-})
+const isDirectRun = (() => {
+  try {
+    if (!process.argv[1]) return false
+    return fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return false
+  }
+})()
+
+if (isDirectRun) {
+  main().catch((err) => {
+    log('fatal:', err)
+    process.exit(1)
+  })
+}
